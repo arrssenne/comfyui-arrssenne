@@ -72,7 +72,8 @@ class SwitchFromAny:
 
 class SwitchFromAny3:
     """Routes a single "any"-typed input to one of three outputs based on an
-    integer selector (1, 2 or 3).
+    integer selector (1, 2 or 3). select=4 sends the input to outputs 2 AND 3
+    at the same time (ex.: Faceswap + Saveas).
 
     The two unselected outputs return an ExecutionBlocker instead of None,
     so downstream nodes on those branches (especially bare output nodes
@@ -97,7 +98,7 @@ class SwitchFromAny3:
         return {
             "required": {
                 "any": (any_type,),
-                "select": ("INT", {"default": 1, "min": 1, "max": 3, "step": 1}),
+                "select": ("INT", {"default": 1, "min": 1, "max": 4, "step": 1}),
             }
         }
 
@@ -106,10 +107,14 @@ class SwitchFromAny3:
     FUNCTION = "execute"
 
     def execute(self, any, select=1):
-        index = min(max(int(select), 1), 3) - 1
+        select = min(max(int(select), 1), 4)
         blocked = ExecutionBlocker(None)
         outputs = [blocked, blocked, blocked]
-        outputs[index] = any
+        if select == 4:
+            outputs[1] = any
+            outputs[2] = any
+        else:
+            outputs[select - 1] = any
         logger.debug("Switch from any (3-way): select=%s", select)
         return tuple(outputs)
 
@@ -853,6 +858,163 @@ class EmptyLatentPreset:
         return _EmptyLatentImage().generate(width, height, batch_size)
 
 
+OLLAMA_CONNECTIVITY = AnyType("OLLAMA_CONNECTIVITY")
+THINK_BLOCK_RE = re.compile(r"<think>.*?(</think>|$)", re.DOTALL | re.IGNORECASE)
+
+
+def ollama_unload(url, model, timeout=10):
+    """Asks an Ollama server to drop `model` from memory (keep_alive=0).
+
+    Checks /api/ps first: a /api/generate call on a model that is not
+    loaded would LOAD it, then unload it. Returns True if an unload was
+    requested. Network errors are logged, never raised (generation must
+    not fail because Ollama is closed).
+    """
+    import json
+    import urllib.request
+
+    base = url.rstrip("/")
+    try:
+        with urllib.request.urlopen(base + "/api/ps", timeout=timeout) as resp:
+            loaded = json.loads(resp.read().decode("utf-8")).get("models", [])
+        names = {m.get("model") for m in loaded} | {m.get("name") for m in loaded}
+        if model not in names:
+            logger.info("Arrssenne Prompt source: %s pas en memoire, rien a decharger.", model)
+            return False
+        body = json.dumps({"model": model, "keep_alive": 0}).encode("utf-8")
+        req = urllib.request.Request(
+            base + "/api/generate", data=body, headers={"Content-Type": "application/json"}
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read()
+        logger.info("Arrssenne Prompt source: %s decharge de la VRAM.", model)
+        return True
+    except Exception as exc:
+        logger.warning("Arrssenne Prompt source: unload Ollama impossible (%s): %s", base, exc)
+        return False
+
+
+class PromptSource:
+    """Picks the prompt that goes to generation: `wildcard` (wildcard_text)
+    or `llm` (llm_text, ex. the `result` of an Ollama Chat node). Inputs are
+    lazy: only the selected branch is executed, so with source=wildcard the
+    LLM is never called.
+
+    If unload_llm is on and a `connection` (Ollama Connectivity node) is
+    plugged in, the Ollama model is unloaded from VRAM (keep_alive=0) before
+    the text is passed on. Since the text then goes to the loader/CLIP, the
+    unload always happens before the model loading and the sampling.
+    With unload_llm on, the node re-runs at every Queue (to always unload).
+
+    Original node; Ollama calls use the standard REST API (urllib, no
+    extra dependency).
+    """
+
+    CATEGORY = "Arrssenne/Text"
+    SOURCES = ["wildcard", "llm"]
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "source": (cls.SOURCES, {"default": "wildcard"}),
+                "unload_llm": ("BOOLEAN", {"default": True}),
+            },
+            "optional": {
+                "wildcard_text": ("STRING", {"forceInput": True, "lazy": True}),
+                "llm_text": ("STRING", {"forceInput": True, "lazy": True}),
+                "connection": (OLLAMA_CONNECTIVITY,),
+            },
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("text",)
+    FUNCTION = "execute"
+
+    @classmethod
+    def IS_CHANGED(cls, unload_llm=True, **kwargs):
+        return float("nan") if unload_llm else ""
+
+    def check_lazy_status(self, source, unload_llm, wildcard_text=None, llm_text=None, connection=None):
+        if source == "llm":
+            return ["llm_text"] if llm_text is None else []
+        return ["wildcard_text"] if wildcard_text is None else []
+
+    def execute(self, source, unload_llm, wildcard_text=None, llm_text=None, connection=None):
+        text = llm_text if source == "llm" else wildcard_text
+        if source == "llm" and text:
+            # thinking models may leave their reasoning in the answer
+            text = THINK_BLOCK_RE.sub("", str(text))
+        if not text or not str(text).strip():
+            if source == "llm":
+                raise RuntimeError(
+                    "Arrssenne Prompt source: le LLM a renvoye une reponse vide "
+                    "(modele qui reflechit sans repondre ? voir la sortie 'thinking' de Ollama Chat)."
+                )
+            raise RuntimeError(
+                "Arrssenne Prompt source: texte vide pour la source 'wildcard' (entree non branchee ?)."
+            )
+        if unload_llm and isinstance(connection, dict) and connection.get("model"):
+            ollama_unload(connection.get("url", "http://127.0.0.1:11434"), connection["model"])
+        return (str(text).strip(),)
+
+
+class AppendLine:
+    """Appends `text` as ONE line at the end of a text file (one prompt per
+    line). Line breaks inside the text are turned into spaces, so the file
+    can be used as-is as a wildcard file. The folder is created if needed.
+
+    Skips the write if the text is identical to the last line already in the
+    file (no duplicates when the same prompt is re-used for several seeds).
+    Passes `text` through unchanged.
+
+    Original node.
+    """
+
+    CATEGORY = "Arrssenne/Text"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "text": ("STRING", {"forceInput": True}),
+                "file_path": ("STRING", {"default": r"E:\Ai image save\Confyui\LLM\llm_prompts.txt"}),
+                "enabled": ("BOOLEAN", {"default": True}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("text",)
+    FUNCTION = "execute"
+    OUTPUT_NODE = True
+
+    def execute(self, text, file_path, enabled=True):
+        line = " ".join(str(text).split())
+        if not enabled or not line or not file_path.strip():
+            return (text,)
+        path = os.path.expanduser(file_path.strip().strip('"'))
+        folder = os.path.dirname(path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        last = ""
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                lines = [l.strip() for l in f if l.strip()]
+            last = lines[-1] if lines else ""
+        if line == last:
+            logger.info("Arrssenne Append line: identique a la derniere ligne, non ajoute.")
+            return (text,)
+        needs_nl = os.path.isfile(path) and os.path.getsize(path) > 0
+        if needs_nl:
+            with open(path, "rb") as f:
+                f.seek(-1, os.SEEK_END)
+                needs_nl = f.read(1) not in (b"\n",)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(("\n" if needs_nl else "") + line + "\n")
+        logger.info("Arrssenne Append line: prompt ajoute a %s", path)
+        return (text,)
+
+
 NODE_CLASS_MAPPINGS = {
     "ArrssenneSwitchFromAny": SwitchFromAny,
     "ArrssenneSwitchFromAny3": SwitchFromAny3,
@@ -863,6 +1025,8 @@ NODE_CLASS_MAPPINGS = {
     "ArrssenneLoadImageFace": LoadImageFace,
     "ArrssenneCardOverlay": CardOverlay,
     "ArrssenneEmptyLatentPreset": EmptyLatentPreset,
+    "ArrssennePromptSource": PromptSource,
+    "ArrssenneAppendLine": AppendLine,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -875,4 +1039,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "ArrssenneLoadImageFace": "Load image FACE + path (Arrssenne)",
     "ArrssenneCardOverlay": "Card overlay (Arrssenne)",
     "ArrssenneEmptyLatentPreset": "Empty Latent presets (Arrssenne)",
+    "ArrssennePromptSource": "Prompt source wildcard/LLM + unload Ollama (Arrssenne)",
+    "ArrssenneAppendLine": "Append line to text file (Arrssenne)",
 }

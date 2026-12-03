@@ -3,6 +3,7 @@
 __all__ = [
     "NODE_CLASS_MAPPINGS",
     "NODE_DISPLAY_NAME_MAPPINGS",
+    "WEB_DIRECTORY",
 ]
 
 __author__ = "arrssenne"
@@ -12,5 +13,5 @@ __version__ = "0.0.1"
 from .src.comfyui_arrssenne.nodes import NODE_CLASS_MAPPINGS
 from .src.comfyui_arrssenne.nodes import NODE_DISPLAY_NAME_MAPPINGS
 
-# Pas de JS custom pour l'instant -> pas de WEB_DIRECTORY.
-# Si on ajoute un jour du JS (web/js/...), le redeclarer ici.
+# JS du pack (web/) : vue compacte du chat Ziggart (arrssenne_compact_chat.js).
+WEB_DIRECTORY = "./web"
