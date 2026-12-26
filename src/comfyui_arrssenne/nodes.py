@@ -488,13 +488,36 @@ def face_image_stem(image):
     return name
 
 
-def build_face_path(base_path, stem):
-    """Join base_path and stem with a Windows backslash, tolerating a
-    trailing separator on base_path. Empty base_path returns stem alone.
-    Pure function, testable outside ComfyUI.
+def sanitize_subfolder_name(name):
+    """Sanitize a single folder segment for Windows paths.
+    Returns "" if empty or unsafe ("." / ".."). Pure function.
+    """
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(name or "")).strip().rstrip(".")
+    if not cleaned or cleaned in (".", ".."):
+        return ""
+    reserved = {
+        "CON", "PRN", "AUX", "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+    if cleaned.split(".", 1)[0].upper() in reserved:
+        cleaned = f"_{cleaned}"
+    return cleaned
+
+
+def build_face_path(base_path, stem, subfolder=""):
+    """Join base_path, stem and optional subfolder with Windows backslashes,
+    tolerating trailing separators. Empty base_path skips the base; empty
+    subfolder skips the subfolder. Pure function, testable outside ComfyUI.
     """
     base = base_path.strip().rstrip("\\/")
-    return f"{base}\\{stem}" if base else stem
+    path = f"{base}\\{stem}" if base else stem
+    raw_sub = str(subfolder or "").replace("/", "\\")
+    parts = [p for p in (seg.strip() for seg in raw_sub.split("\\")) if p and p not in (".", "..")]
+    if parts:
+        sub_norm = "\\".join(parts)
+        path = f"{path}\\{sub_norm}" if path else sub_norm
+    return path
 
 
 class LoadImageFace:
@@ -502,7 +525,8 @@ class LoadImageFace:
     like the builtin LoadImage, and additionally outputs a save path built
     from the chosen file's name — base_path + "\\" + name without
     extension (e.g. base "E:\\Ai image save\\Confyui" + "Lyne.jpg" ->
-    "E:\\Ai image save\\Confyui\\Lyne").
+    "E:\\Ai image save\\Confyui\\Lyne"), with an optional `subfolder`
+    appended when connected (e.g. "...\\Lyne\\krea2-grok").
 
     Meant to feed the `path` input of Image Saver Simple so the save
     directory follows the selected face automatically. Also outputs the
@@ -522,24 +546,28 @@ class LoadImageFace:
         required = {"base_path": ("STRING", {"default": "E:\\Ai image save\\Confyui"})}
         required.update(t["required"])  # base_path first, then image (+upload)
         t["required"] = required
+        optional = dict(t.get("optional", {}))
+        optional["subfolder"] = ("STRING", {"default": "", "forceInput": True})
+        t["optional"] = optional
         return t
 
     RETURN_TYPES = ("IMAGE", "MASK", "STRING", "STRING")
     RETURN_NAMES = ("IMAGE", "MASK", "path", "name")
     FUNCTION = "execute"
 
-    def execute(self, base_path, image, **kwargs):
+    def execute(self, base_path, image, subfolder="", **kwargs):
         from nodes import LoadImage as _LoadImage
 
         img, mask = _LoadImage().load_image(image)
         stem = face_image_stem(image)
-        return img, mask, build_face_path(base_path, stem), stem
+        return img, mask, build_face_path(base_path, stem, subfolder), stem
 
     @classmethod
-    def IS_CHANGED(cls, base_path, image, **kwargs):
+    def IS_CHANGED(cls, base_path, image, subfolder="", **kwargs):
         from nodes import LoadImage as _LoadImage
 
-        return _LoadImage.IS_CHANGED(image)
+        img_sig = _LoadImage.IS_CHANGED(image)
+        return f"{img_sig}|{subfolder}" if subfolder else img_sig
 
     @classmethod
     def VALIDATE_INPUTS(cls, image, **kwargs):
@@ -1015,6 +1043,288 @@ class AppendLine:
         return (text,)
 
 
+def _natural_key(name):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
+
+
+class LinesFromFolder:
+    """Reads every .txt file of a folder, in name order (lot01, lot02, ...),
+    as ONE continuous list of prompts (one prompt per non-empty line), and
+    outputs the line number `index` (0 = first line of the first file).
+
+    Replaces pasting each batch of prompts into a "Line by line" selector:
+    set `index` to 0 with control_after_generate = increment, put the total
+    next to Run, and it chains from one file to the next by itself.
+    Past the end of the list it stops with a clear error (no wrap-around,
+    so no duplicate images).
+
+    Original node.
+    """
+
+    CATEGORY = "Arrssenne/Text"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "folder": ("STRING", {"default": r"D:\Claude work\projets\comfyui\txt"}),
+                "index": ("INT", {"default": 0, "min": 0, "max": 999999, "control_after_generate": True}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING", "INT", "STRING")
+    RETURN_NAMES = ("prompt", "total", "info")
+    FUNCTION = "execute"
+
+    @staticmethod
+    def _files(folder):
+        folder = os.path.expanduser(folder.strip().strip('"'))
+        if not os.path.isdir(folder):
+            raise ValueError(f"Lines from folder: dossier introuvable : {folder}")
+        names = sorted((n for n in os.listdir(folder)
+                        if n.lower().endswith(".txt") and os.path.isfile(os.path.join(folder, n))),
+                       key=_natural_key)
+        if not names:
+            raise ValueError(f"Lines from folder: aucun fichier .txt dans {folder}")
+        return [os.path.join(folder, n) for n in names]
+
+    @classmethod
+    def IS_CHANGED(cls, folder, index):
+        try:
+            stamp = [(f, os.path.getmtime(f), os.path.getsize(f)) for f in cls._files(folder)]
+        except Exception:
+            stamp = None
+        return f"{index}|{stamp}"
+
+    def execute(self, folder, index):
+        entries = []  # (file name, line number in file, text)
+        for path in self._files(folder):
+            with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+                lines = [l.strip() for l in f if l.strip()]
+            entries += [(os.path.basename(path), i + 1, t) for i, t in enumerate(lines)]
+        total = len(entries)
+        nfiles = len({e[0] for e in entries})
+        if index >= total:
+            raise ValueError(
+                f"Lines from folder: fin de la liste (index {index}, il y a {total} prompts "
+                f"dans {nfiles} fichiers). Remets l'index a 0 ou vide la file.")
+        name, n, text = entries[index]
+        info = f"prompt {index + 1} / {total} ({name}, ligne {n}) — {total} prompts dans {nfiles} fichiers"
+        logger.info("Arrssenne Lines from folder: %s", info)
+        return (text, total, info)
+
+
+WILDCARD_TOKEN_RE = re.compile(r"__([\w.\-+/*\\]+?)__")
+WILDCARD_WEIGHT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*::(.*)$", re.DOTALL)
+WILDCARD_MULTI_RE = re.compile(r"^\s*(?:\d+(?:-\d+)?|-\d+)\$\$")
+
+
+def _strip_comment_lines(text):
+    """Strip lines whose first non-space character is '#', matching Impact Pack."""
+    lines0 = []
+    skipped = False
+    for line in str(text or "").split("\n"):
+        if line.lstrip().startswith("#"):
+            skipped = True
+            continue
+        if not lines0:
+            lines0.append(line)
+        elif skipped:
+            lines0[-1] += " " + line
+            skipped = False
+        else:
+            lines0.append(line)
+    return "\n".join(lines0)
+
+
+def _is_escaped(text, idx):
+    bs = 0
+    j = idx - 1
+    while j >= 0 and text[j] == "\\":
+        bs += 1
+        j -= 1
+    return (bs % 2) == 1
+
+
+def _find_first_top_level_choice(text, start_at=0):
+    """Return (start, end, inner) for the first balanced unescaped {...} block."""
+    depth = 0
+    start = -1
+    for i in range(start_at, len(text)):
+        ch = text[i]
+        if ch == "{" and not _is_escaped(text, i):
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "}" and not _is_escaped(text, i) and depth > 0:
+            depth -= 1
+            if depth == 0:
+                return start, i, text[start + 1 : i]
+    return None
+
+
+def _split_top_level_options(inner):
+    """Split a choice block on unescaped '|' characters at brace depth 0."""
+    parts = []
+    depth = 0
+    buf_start = 0
+    for i, ch in enumerate(inner):
+        if ch == "{" and not _is_escaped(inner, i):
+            depth += 1
+        elif ch == "}" and not _is_escaped(inner, i) and depth > 0:
+            depth -= 1
+        elif ch == "|" and depth == 0 and not _is_escaped(inner, i):
+            parts.append(inner[buf_start:i])
+            buf_start = i + 1
+    parts.append(inner[buf_start:])
+    return parts
+
+
+def _parse_weight_and_text(option):
+    m = WILDCARD_WEIGHT_RE.match(option)
+    if not m:
+        return 1.0, option
+    try:
+        return float(m.group(1)), m.group(2)
+    except ValueError:
+        return 1.0, option
+
+
+def extract_wildcard_subfolder(text):
+    """Extract the top-level wildcard folder/name (segment before '/') from
+    the first __wildcard__ token found in `text`, sanitized for Windows paths.
+    Example: "__krea2-grok/wallpaper__" -> "krea2-grok".
+    Returns "" when no usable wildcard token is present. Pure function.
+    """
+    for match in WILDCARD_TOKEN_RE.findall(str(text or "")):
+        norm = match.strip().replace("\\", "/")
+        parts = [p.strip() for p in norm.split("/") if p.strip()]
+        if not parts:
+            continue
+        first = parts[0]
+        if "*" in first:
+            continue
+        sanitized = sanitize_subfolder_name(first)
+        if sanitized:
+            return sanitized
+    return ""
+
+
+def choose_wildcard_branch(text, seed, max_depth=32):
+    """Deterministically pick one branch from Impact-style {...|...} blocks
+    (respecting nesting and optional numeric weights like '2::...'), then
+    return (chosen_text, subfolder). Pure function, testable outside ComfyUI.
+
+    - Multi-select blocks using Impact Pack's 'N$$...' syntax are left intact
+      for Impact Pack to expand (no single subfolder is guessed if '|' appears).
+    - Plain manual prompts without __wildcard__ return subfolder="".
+    """
+    rng = random.Random(seed)
+    current = _strip_comment_lines(text)
+    search_from = 0
+    multi_wildcard_ambiguous = False
+
+    for _ in range(max_depth):
+        block = _find_first_top_level_choice(current, search_from)
+        if block is None:
+            break
+        start, end, inner = block
+        options = _split_top_level_options(inner)
+        if options and WILDCARD_MULTI_RE.match(options[0]):
+            if len(options) > 1 and WILDCARD_TOKEN_RE.search(inner):
+                multi_wildcard_ambiguous = True
+            search_from = end + 1
+            continue
+        weighted = [_parse_weight_and_text(opt) for opt in options]
+        total_weight = sum(w for w, _ in weighted if w > 0)
+        if total_weight <= 0:
+            search_from = end + 1
+            continue
+        pick = rng.random() * total_weight
+        acc = 0.0
+        selected = weighted[-1][1]
+        for w, opt_text in weighted:
+            if w <= 0:
+                continue
+            acc += w
+            if pick <= acc:
+                selected = opt_text
+                break
+        current = current[:start] + selected + current[end + 1 :]
+        # Re-scan from `start` so nested choices inside the selected branch
+        # (e.g. {{__krea2-grok/a__|__krea2-kimi/b__}|__krea2-gemini/c__}) resolve too.
+        search_from = start
+
+    if multi_wildcard_ambiguous:
+        return current, ""
+    return current, extract_wildcard_subfolder(current)
+
+
+class WildcardWithSubfolder:
+    """Resolves a prompt containing Impact Pack wildcards/choices server-side
+    from `seed`, and also outputs the top-level wildcard name (the segment
+    before '/', e.g. 'krea2-grok' from '__krea2-grok/wallpaper__') so save
+    nodes can automatically route each image into a matching subfolder.
+
+    For manual prompts (no __wildcard__ token), `subfolder` is "" so images
+    save directly in the base folder as usual.
+
+    Delegates final wildcard expansion to ComfyUI-Impact-Pack's
+    ImpactWildcardProcessor.process (no reimplementation of YAML/TXT loading).
+    """
+
+    CATEGORY = "Arrssenne/Text"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "text": (
+                    "STRING",
+                    {
+                        "multiline": True,
+                        "dynamicPrompts": False,
+                        "default": "{ __krea2-grok/wallpaper__ | __krea2-kimi/wallpaper__ | __krea2-gemini/wallpaper__ }",
+                    },
+                ),
+                "seed": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 0xFFFFFFFFFFFFFFFF,
+                        "control_after_generate": True,
+                    },
+                ),
+            }
+        }
+
+    RETURN_TYPES = ("STRING", "STRING")
+    RETURN_NAMES = ("prompt", "subfolder")
+    FUNCTION = "execute"
+
+    @classmethod
+    def IS_CHANGED(cls, text, seed):
+        return f"{seed}|{text}"
+
+    def execute(self, text, seed):
+        chosen_text, subfolder = choose_wildcard_branch(text, seed)
+        inner_seed = random.Random(seed).randint(0, 0x7FFFFFFF)
+
+        import nodes as comfy_nodes
+
+        impact_cls = comfy_nodes.NODE_CLASS_MAPPINGS.get("ImpactWildcardProcessor")
+        if impact_cls is None:
+            raise RuntimeError(
+                "Arrssenne Wildcard + subfolder: le pack ComfyUI-Impact-Pack "
+                "(ImpactWildcardProcessor) est introuvable."
+            )
+
+        processed = impact_cls.process(text=chosen_text, seed=inner_seed)
+        logger.info("Arrssenne Wildcard + subfolder: subfolder=%r (seed=%s)", subfolder, seed)
+        return (str(processed), subfolder)
+
+
 NODE_CLASS_MAPPINGS = {
     "ArrssenneSwitchFromAny": SwitchFromAny,
     "ArrssenneSwitchFromAny3": SwitchFromAny3,
@@ -1027,6 +1337,8 @@ NODE_CLASS_MAPPINGS = {
     "ArrssenneEmptyLatentPreset": EmptyLatentPreset,
     "ArrssennePromptSource": PromptSource,
     "ArrssenneAppendLine": AppendLine,
+    "ArrssenneLinesFromFolder": LinesFromFolder,
+    "ArrssenneWildcardWithSubfolder": WildcardWithSubfolder,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -1041,4 +1353,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "ArrssenneEmptyLatentPreset": "Empty Latent presets (Arrssenne)",
     "ArrssennePromptSource": "Prompt source wildcard/LLM + unload Ollama (Arrssenne)",
     "ArrssenneAppendLine": "Append line to text file (Arrssenne)",
+    "ArrssenneLinesFromFolder": "Lines from folder (.txt) by index (Arrssenne)",
+    "ArrssenneWildcardWithSubfolder": "Wildcard prompt + subfolder (Arrssenne)",
 }
