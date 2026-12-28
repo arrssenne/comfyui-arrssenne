@@ -10,10 +10,14 @@ import math
 import os
 import random
 import re
+import threading
 
 from comfy_execution.graph import ExecutionBlocker
 
+from .yaml_scanner import register_wildcard_routes
+
 logger = logging.getLogger("ComfyUI-Arrssenne")
+register_wildcard_routes()
 
 
 class AnyType(str):
@@ -1210,19 +1214,44 @@ def extract_wildcard_subfolder(text):
     return ""
 
 
-def choose_wildcard_branch(text, seed, max_depth=32):
-    """Deterministically pick one branch from Impact-style {...|...} blocks
-    (respecting nesting and optional numeric weights like '2::...'), then
-    return (chosen_text, subfolder). Pure function, testable outside ComfyUI.
+_ALTERNANCE_LOCK = threading.Lock()
+_ALTERNANCE_COUNTERS = {}
 
+
+def reset_alternance_counters():
+    """Clear all in-memory round-robin counters (useful for tests)."""
+    with _ALTERNANCE_LOCK:
+        _ALTERNANCE_COUNTERS.clear()
+
+
+def _next_alternance_index(counter_key, count):
+    with _ALTERNANCE_LOCK:
+        cur = _ALTERNANCE_COUNTERS.get(counter_key, 0)
+        idx = cur % count
+        _ALTERNANCE_COUNTERS[counter_key] = cur + 1
+    return idx
+
+
+def choose_wildcard_branch(text, seed, max_depth=32, pick_mode="random", counter_key=None):
+    """Pick one branch from Impact-style {...|...} blocks (respecting nesting
+    and optional numeric weights like '2::...'), then return
+    (chosen_text, subfolder). Pure function, testable outside ComfyUI.
+
+    - pick_mode="random": deterministic choice from `seed`.
+    - pick_mode="alternance": strict round-robin (0, 1, 2, 0, ...) on the
+      first top-level choice block that contains __wildcard__ tokens (or the
+      first multi-option block if none has wildcards); remaining nested choices
+      still use `seed`.
     - Multi-select blocks using Impact Pack's 'N$$...' syntax are left intact
       for Impact Pack to expand (no single subfolder is guessed if '|' appears).
     - Plain manual prompts without __wildcard__ return subfolder="".
     """
     rng = random.Random(seed)
-    current = _strip_comment_lines(text)
+    cleaned = _strip_comment_lines(text)
+    current = cleaned
     search_from = 0
     multi_wildcard_ambiguous = False
+    alternance_used = False
 
     for _ in range(max_depth):
         block = _find_first_top_level_choice(current, search_from)
@@ -1236,20 +1265,32 @@ def choose_wildcard_branch(text, seed, max_depth=32):
             search_from = end + 1
             continue
         weighted = [_parse_weight_and_text(opt) for opt in options]
-        total_weight = sum(w for w, _ in weighted if w > 0)
-        if total_weight <= 0:
-            search_from = end + 1
-            continue
-        pick = rng.random() * total_weight
-        acc = 0.0
-        selected = weighted[-1][1]
-        for w, opt_text in weighted:
-            if w <= 0:
+        use_alternance = (
+            pick_mode == "alternance"
+            and not alternance_used
+            and len(weighted) > 1
+            and WILDCARD_TOKEN_RE.search(inner) is not None
+        )
+        if use_alternance:
+            key = (str(counter_key or ""), cleaned)
+            idx = _next_alternance_index(key, len(weighted))
+            selected = weighted[idx][1]
+            alternance_used = True
+        else:
+            total_weight = sum(w for w, _ in weighted if w > 0)
+            if total_weight <= 0:
+                search_from = end + 1
                 continue
-            acc += w
-            if pick <= acc:
-                selected = opt_text
-                break
+            pick = rng.random() * total_weight
+            acc = 0.0
+            selected = weighted[-1][1]
+            for w, opt_text in weighted:
+                if w <= 0:
+                    continue
+                acc += w
+                if pick <= acc:
+                    selected = opt_text
+                    break
         current = current[:start] + selected + current[end + 1 :]
         # Re-scan from `start` so nested choices inside the selected branch
         # (e.g. {{__krea2-grok/a__|__krea2-kimi/b__}|__krea2-gemini/c__}) resolve too.
@@ -1262,9 +1303,14 @@ def choose_wildcard_branch(text, seed, max_depth=32):
 
 class WildcardWithSubfolder:
     """Resolves a prompt containing Impact Pack wildcards/choices server-side
-    from `seed`, and also outputs the top-level wildcard name (the segment
-    before '/', e.g. 'krea2-grok' from '__krea2-grok/wallpaper__') so save
-    nodes can automatically route each image into a matching subfolder.
+    from `seed` (or in strict round-robin order with pick_mode="alternance"),
+    and also outputs the top-level wildcard name (the segment before '/',
+    e.g. 'krea2-grok' from '__krea2-grok/wallpaper__') so save nodes can
+    automatically route each image into a matching subfolder.
+
+    Paired with web/arrssenne_wildcard_subfolder.js and /arrssenne/wildcard_yamls
+    for visual folder filtering (Best / Krea2 / Other / Toutes) and multi-select
+    YAML checkbox building.
 
     For manual prompts (no __wildcard__ token), `subfolder` is "" so images
     save directly in the base folder as usual.
@@ -1274,6 +1320,7 @@ class WildcardWithSubfolder:
     """
 
     CATEGORY = "Arrssenne/Text"
+    PICK_MODES = ["random", "alternance"]
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -1296,7 +1343,11 @@ class WildcardWithSubfolder:
                         "control_after_generate": True,
                     },
                 ),
-            }
+                "pick_mode": (cls.PICK_MODES, {"default": "random"}),
+            },
+            "hidden": {
+                "unique_id": "UNIQUE_ID",
+            },
         }
 
     RETURN_TYPES = ("STRING", "STRING")
@@ -1304,11 +1355,15 @@ class WildcardWithSubfolder:
     FUNCTION = "execute"
 
     @classmethod
-    def IS_CHANGED(cls, text, seed):
+    def IS_CHANGED(cls, text, seed, pick_mode="random", unique_id=None):
+        if pick_mode == "alternance":
+            return float("nan")
         return f"{seed}|{text}"
 
-    def execute(self, text, seed):
-        chosen_text, subfolder = choose_wildcard_branch(text, seed)
+    def execute(self, text, seed, pick_mode="random", unique_id=None):
+        chosen_text, subfolder = choose_wildcard_branch(
+            text, seed, pick_mode=pick_mode, counter_key=unique_id
+        )
         inner_seed = random.Random(seed).randint(0, 0x7FFFFFFF)
 
         import nodes as comfy_nodes
@@ -1321,7 +1376,10 @@ class WildcardWithSubfolder:
             )
 
         processed = impact_cls.process(text=chosen_text, seed=inner_seed)
-        logger.info("Arrssenne Wildcard + subfolder: subfolder=%r (seed=%s)", subfolder, seed)
+        logger.info(
+            "Arrssenne Wildcard + subfolder: mode=%s subfolder=%r (seed=%s)",
+            pick_mode, subfolder, seed,
+        )
         return (str(processed), subfolder)
 
 
